@@ -1,0 +1,90 @@
+name: action-ssh
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+# Only one server at a time, so the hostname stays predictable
+concurrency:
+  group: action-ssh
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  vps:
+    runs-on: ubuntu-latest
+    timeout-minutes: 360
+
+    steps:
+      - name: 🧹 Free up disk space
+        run: |
+          df -h /
+          sudo docker system prune --all --force --volumes || true
+          sudo rm -rf \
+            /usr/share/dotnet /usr/share/swift /usr/share/miniconda \
+            /usr/local/lib/android /usr/local/lib/node_modules \
+            /usr/local/.ghcup /usr/local/julia* /usr/local/aws-cli /usr/local/aws-sam-cli \
+            /usr/local/share/powershell /usr/local/share/chromium \
+            /usr/local/share/boost /usr/local/share/vcpkg \
+            /usr/lib/jvm /usr/lib/google-cloud-sdk /usr/lib/firefox \
+            /opt/ghc /opt/hostedtoolcache /opt/az /opt/microsoft /opt/google /opt/pipx \
+            /home/linuxbrew
+          sudo apt-get clean
+          df -h /
+
+      - name: 📦 Install Nix
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSfL https://install.determinate.systems/nix \
+            | sh -s -- install --no-confirm
+
+      - name: 🏠 Apply Home Manager config
+        env:
+          HOME_MANAGER_COMMAND: ${{ secrets.HOME_MANAGER_COMMAND }}
+          # Back up existing dotfiles (.bashrc, .profile) instead of failing on them
+          HOME_MANAGER_BACKUP_EXT: backup
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          [ -n "$HOME_MANAGER_COMMAND" ] || { echo "HOME_MANAGER_COMMAND secret is empty"; exit 1; }
+          eval "$HOME_MANAGER_COMMAND"
+
+      - name: 🐚 Set zsh as login shell
+        run: |
+          . /nix/var/nix/profiles/default/etc/profile.d/nix-daemon.sh
+          export PATH="$HOME/.nix-profile/bin:$PATH"
+          ZSH_PATH="$(command -v zsh)" || { echo "zsh not found: enable programs.zsh in your config"; exit 1; }
+          echo "$ZSH_PATH" | sudo tee -a /etc/shells > /dev/null
+          sudo chsh -s "$ZSH_PATH" "$USER"
+          # The SSH session below starts $SHELL
+          echo "SHELL=$ZSH_PATH" >> "$GITHUB_ENV"
+          echo "$HOME/.nix-profile/bin" >> "$GITHUB_PATH"
+
+      - name: 🔐 SSH session (only your key)
+        env:
+          SSH_PUBLIC_KEY: ${{ secrets.SSH_PUBLIC_KEY }}
+        run: |
+          [ -n "$SSH_PUBLIC_KEY" ] || { echo "SSH_PUBLIC_KEY secret is empty"; exit 1; }
+
+          curl -sSfL https://github.com/owenthereal/upterm/releases/latest/download/upterm_linux_amd64.tar.gz \
+            | sudo tar -xz -C /usr/local/bin upterm
+
+          install -d -m 700 "$HOME/.ssh"
+          printf '%s\n' "$SSH_PUBLIC_KEY" > "$HOME/.ssh/allowed_keys"
+          ssh-keygen -q -t ed25519 -N '' -f "$HOME/.ssh/upterm"
+
+          # Pin the relay's key (published in the upterm README)
+          RELAY_KEY="ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAICiecex8Dq718eSe1CCLgLvDmI7AagvCtax7brPFWkh4"
+          echo "@cert-authority uptermd.upterm.dev $RELAY_KEY" > "$HOME/.ssh/upterm_known_hosts"
+
+          upterm host --detach --accept --output json \
+            --authorized-keys "$HOME/.ssh/allowed_keys" \
+            --private-key "$HOME/.ssh/upterm" \
+            --known-hosts "$HOME/.ssh/upterm_known_hosts" \
+            -- "$SHELL" -l > /tmp/session.json
+
+          echo "Connect with: $(jq -er .sshCommand /tmp/session.json)"
+
+          # Keeps the job alive until you type 'exit' in the session
+          upterm session wait "$(jq -er .name /tmp/session.json)"
